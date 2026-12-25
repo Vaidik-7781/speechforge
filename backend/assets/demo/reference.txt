@@ -1,0 +1,15 @@
+Good morning everyone, thanks for joining the project review. Today we need to decide what goes into the final demo.
+Morning. I finished the noise reduction module yesterday, and the audio quality is much better now.
+That is great news, Rohan. How accurate is the transcription on our classroom recordings?
+The word error rate dropped from eighteen percent to about nine percent. The remaining errors are mostly names and technical terms.
+May I ask a question? What happens when the system hears a person who never registered their voice?
+Good question. It gives them a generic label, like speaker three. We never guess an identity when the match is weak.
+I like that. Voice matching should not be treated as proof of identity, so please show that warning clearly.
+Agreed. I will add the warning to the speaker panel by Thursday.
+Perfect. We also need to finish the testing report. Rohan, can you send me the diarization results tomorrow?
+Yes, I will send the results tomorrow morning.
+One concern from my side. Long recordings take too much time to review. Can people search for a topic and jump to that moment?
+Yes, every sentence has a timestamp. You click on a word, and the audio plays from that exact point.
+The search also covers all previous meetings, not only the current one.
+Excellent. That will save a lot of time for teachers and students.
+Then we have decided. The final demo will show upload, speaker names, search, and export. Let us meet again on Friday at ten.

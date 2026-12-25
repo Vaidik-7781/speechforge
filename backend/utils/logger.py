@@ -1,27 +1,16 @@
-"""
-Structured JSON Logger
-Outputs machine-readable JSON log lines to file + human-readable to console.
-"""
+"""Structured logging: readable lines on the console, JSON lines on disk."""
 
-import logging
 import json
+import logging
+import os
 import sys
-from pathlib import Path
 from datetime import datetime, timezone
-
-Path("data/logs").mkdir(parents=True, exist_ok=True)
-
-LOG_FILE = "data/logs/speechforge.jsonl"
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 
-class JsonLineHandler(logging.Handler):
-    """Writes one JSON object per log line to a .jsonl file."""
-
-    def __init__(self, filepath: str):
-        super().__init__()
-        self.filepath = filepath
-
-    def emit(self, record: logging.LogRecord):
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
@@ -30,27 +19,29 @@ class JsonLineHandler(logging.Handler):
         }
         if record.exc_info:
             entry["exc"] = self.formatException(record.exc_info)
-        with open(self.filepath, "a") as f:
-            f.write(json.dumps(entry) + "\n")
+        return json.dumps(entry, ensure_ascii=False)
+
+
+def _configure() -> logging.Logger:
+    root = logging.getLogger("speechforge")
+    if root.handlers:
+        return root
+    root.setLevel(os.environ.get("LOG_LEVEL", "INFO").upper())
+    root.propagate = False
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s  %(message)s", "%H:%M:%S"))
+    root.addHandler(console)
+    try:
+        log_dir = Path(os.environ.get("DATA_DIR", "data")) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(log_dir / "speechforge.jsonl", maxBytes=5_000_000, backupCount=3, encoding="utf-8")
+        fh.setFormatter(JsonFormatter())
+        root.addHandler(fh)
+    except OSError as exc:
+        root.warning(f"File logging is off: {exc}")
+    return root
 
 
 def get_logger(name: str) -> logging.Logger:
-    logger = logging.getLogger(name)
-    if not logger.handlers:
-        logger.setLevel(logging.DEBUG)
-
-        # Console handler — human readable
-        console = logging.StreamHandler(sys.stdout)
-        console.setLevel(logging.INFO)
-        console.setFormatter(logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-            datefmt="%H:%M:%S"
-        ))
-        logger.addHandler(console)
-
-        # JSON lines file handler
-        file_handler = JsonLineHandler(LOG_FILE)
-        file_handler.setLevel(logging.DEBUG)
-        logger.addHandler(file_handler)
-
-    return logger
+    _configure()
+    return logging.getLogger(f"speechforge.{name}")

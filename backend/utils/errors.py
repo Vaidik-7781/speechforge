@@ -1,16 +1,16 @@
-"""Custom exception hierarchy for SpeechForge pipeline stages."""
+"""Custom exception hierarchy for SpeechForge."""
 
 
 class SpeechForgeError(Exception):
-    """Base exception for all pipeline errors."""
+    """Base exception. The message is safe to show to the user."""
 
 
 class AcquisitionError(SpeechForgeError):
-    """yt-dlp download or FFmpeg extraction failure."""
+    """Upload, link download or FFmpeg decoding failure."""
 
 
 class PreprocessingError(SpeechForgeError):
-    """Audio normalization or format validation failure."""
+    """Audio normalization or validation failure."""
 
 
 class TranscriptionError(SpeechForgeError):
@@ -18,12 +18,12 @@ class TranscriptionError(SpeechForgeError):
 
 
 class DiarizationError(SpeechForgeError):
-    """pyannote speaker diarization failure."""
+    """Speaker diarization failure."""
 
 
-class EmotionTaggingError(SpeechForgeError):
-    """Emotion recognition model failure."""
+class ModelError(SpeechForgeError):
+    """A model could not be downloaded or loaded."""
 
 
-class ExportError(SpeechForgeError):
-    """Output serialization failure."""
+class JobCancelled(SpeechForgeError):
+    """The recording was deleted or the job was stopped while it was running."""

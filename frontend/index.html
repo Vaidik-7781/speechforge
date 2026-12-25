@@ -3,7 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SpeechForge — Speech Data Annotation Pipeline</title>
+    <meta name="description" content="Turn a recording into a transcript that shows who spoke, what they said and when." />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>SpeechForge</title>
+    <script>
+      // Set the theme before first paint so the page never flashes.
+      try {
+        const t = localStorage.getItem('theme') || 'system'
+        const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+      } catch {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

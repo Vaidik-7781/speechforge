@@ -1,34 +1,24 @@
-# SpeechForge Backend Dependencies
-# Install: pip install -r requirements.txt
+# Web
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+python-multipart>=0.0.9
+sqlalchemy>=2.0.30,<3
+cryptography>=43
 
-# --- Web Framework ---
-fastapi==0.111.0
-uvicorn[standard]==0.29.0
-pydantic==2.7.1
+# Audio
+librosa>=0.10.2,<2
+soundfile>=0.12.1
+imageio-ffmpeg>=0.5.1
+yt-dlp[default,deno]>=2025.11.12
 
-# --- Audio Acquisition ---
-yt-dlp>=2024.5.1          # YouTube/web video downloader
-# FFmpeg must be installed system-wide: brew install ffmpeg / apt install ffmpeg
+# Models (ONNX Runtime, no PyTorch, no GPU)
+onnxruntime>=1.20,<2
+onnx>=1.17,<2
+sherpa-onnx>=2.0.4,<3
+kaldi-native-fbank>=1.20
 
-# --- Audio Processing ---
-librosa==0.10.2            # Audio loading, resampling, feature extraction
-soundfile==0.12.1          # Fast WAV read/write (libsndfile binding)
-torchaudio==2.3.0          # PyTorch audio utilities + transforms
-torch==2.3.0               # PyTorch (CPU version; use torch+cu121 for GPU)
-numpy==1.26.4
-
-# --- ASR ---
-openai-whisper==20240930   # Multilingual speech recognition
-# Also needs: pip install ffmpeg-python
-
-# --- Speaker Diarization ---
-pyannote.audio==3.2.0      # State-of-art speaker diarization
-# Requires HF_TOKEN for gated model: https://huggingface.co/pyannote/speaker-diarization-3.1
-
-# --- Emotion Recognition ---
-transformers==4.41.0       # HuggingFace model hub + inference
-huggingface-hub==0.23.0
-
-# --- Utilities ---
-python-multipart==0.0.9    # FastAPI file uploads
-httpx==0.27.0              # Async HTTP client (for health checks)
+# Numbers and text
+numpy>=2.0,<3
+scipy>=1.14
+scikit-learn>=1.5
+python-docx>=1.1

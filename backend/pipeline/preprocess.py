@@ -1,99 +1,81 @@
 """
-Stage 2 — Audio Preprocessing
-Validates and normalizes the raw WAV produced by Stage 1.
-Uses librosa, soundfile, and torchaudio.
+Stage 2 — Clean and level the audio.
 
-Operations:
-- Inspect audio metadata: sample rate, channels, duration, format
-- Resample to 16kHz if not already (librosa)
-- Convert stereo → mono by averaging channels
-- Peak-normalize amplitude to [-1, 1]
-- Trim leading/trailing silence (librosa)
-- Save processed WAV with soundfile
+Three versions come out of here, because each consumer wants something different. Measured on
+the bundled test meeting with noise added at 5 dB:
+
+  - diarization hears the levelled original. Noise reduction makes voices sound alike; feeding it
+    denoised audio merged two of the three speakers (0% error became 28%).
+  - Whisper hears the levelled original too, except in heavy noise, where a half-and-half blend
+    with the denoised version cut word errors from 18.3% to 14.8%.
+  - people hear the denoised version whenever they switch on "Reduce noise" in the player.
+
+Silence is never trimmed from the start: that would shift every timestamp.
 """
 
-import numpy as np
+from __future__ import annotations
+
+from dataclasses import dataclass
+
 import librosa
-import soundfile as sf
-import torchaudio
-import torchaudio.transforms as T
-import torch
-from pathlib import Path
-from utils.logger import get_logger
+import numpy as np
+from scipy.signal import butter, sosfiltfilt
+
+from engine.enhance import Denoiser, estimate_snr
 from utils.errors import PreprocessingError
 
-logger = get_logger(__name__)
+SR = 16_000
+NOISY_DB = 12.0
+TARGET_RMS_DB = -22.0
+_HIGHPASS = butter(4, 60, "highpass", fs=SR, output="sos")
 
-TARGET_SR = 16_000   # Whisper + pyannote both require 16kHz
-TARGET_CHANNELS = 1  # mono
+
+@dataclass
+class Prepared:
+    speakers: np.ndarray      # for diarization and voiceprints
+    asr: np.ndarray           # for Whisper
+    clean: np.ndarray         # for listening
+    snr_db: float
+    level_db: float
+    blended: bool
 
 
-def preprocess_audio(ctx: dict) -> dict:
-    """
-    Load raw WAV, validate, normalize, and save as processed.wav.
-    Populates ctx with audio metadata for downstream stages.
-    """
-    raw_wav: Path = ctx["raw_wav"]
-    workspace: Path = ctx["workspace"]
-    processed_wav = workspace / "processed.wav"
-
-    # --- Inspect with soundfile (fast, no decoding) ---
-    info = sf.info(str(raw_wav))
-    logger.info(
-        f"Raw audio: {info.duration:.1f}s | {info.samplerate}Hz | "
-        f"{info.channels}ch | {info.format} / {info.subtype}"
-    )
-
-    if info.duration < 1.0:
-        raise PreprocessingError(f"Audio too short ({info.duration:.2f}s). Minimum 1 second required.")
-    if info.duration > 7200:
-        raise PreprocessingError(f"Audio too long ({info.duration:.0f}s). Max 2 hours supported.")
-
-    # --- Load with librosa (handles resampling + mono conversion) ---
-    audio, sr = librosa.load(str(raw_wav), sr=TARGET_SR, mono=True)
-    logger.info(f"Loaded with librosa: {len(audio)} samples @ {sr}Hz (mono)")
-
-    # --- Validate no NaN/Inf from corrupted files ---
-    if not np.isfinite(audio).all():
-        raise PreprocessingError("Audio contains NaN or Inf values — file may be corrupted")
-
-    # --- Trim silence from edges ---
-    audio_trimmed, trim_indices = librosa.effects.trim(audio, top_db=30)
-    trim_start = trim_indices[0] / sr
-    trim_end = (len(audio) - trim_indices[1]) / sr
-    logger.info(f"Trimmed silence: {trim_start:.2f}s from start, {trim_end:.2f}s from end")
-
-    # --- Peak normalization ---
-    peak = np.abs(audio_trimmed).max()
-    if peak > 0:
-        audio_normalized = audio_trimmed / peak
+def level(audio: np.ndarray) -> np.ndarray:
+    """Bring the speech, not the silence around it, to a standard loudness without clipping."""
+    if len(audio) > SR:
+        frames = librosa.feature.rms(y=audio, frame_length=1024, hop_length=512)[0]
+        loud = float(np.sqrt(np.mean(frames[frames >= np.percentile(frames, 60)] ** 2)))
     else:
-        raise PreprocessingError("Audio is silent (all zeros) — nothing to process")
+        loud = float(np.sqrt(np.mean(audio ** 2)))
+    if loud < 1e-7:
+        return audio
+    gain = 10 ** (TARGET_RMS_DB / 20) / loud
+    peak = float(np.percentile(np.abs(audio), 99.99)) * gain
+    if peak > 0.97:
+        gain *= 0.97 / peak
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
 
-    # --- Save processed WAV with soundfile ---
-    sf.write(str(processed_wav), audio_normalized, TARGET_SR, subtype="PCM_16")
-    logger.info(f"Saved processed.wav: {processed_wav.stat().st_size // 1024} KB")
 
-    # --- Verify with torchaudio (second opinion) ---
-    waveform, sample_rate = torchaudio.load(str(processed_wav))
-    assert sample_rate == TARGET_SR, f"SR mismatch after save: {sample_rate}"
-    assert waveform.shape[0] == TARGET_CHANNELS, f"Channel mismatch after save: {waveform.shape[0]}"
-    logger.info(f"torchaudio verification: shape={waveform.shape}, sr={sample_rate}Hz ✓")
+def prepare(audio: np.ndarray, denoiser: Denoiser, noise_reduction: str = "auto", progress=None) -> Prepared:
+    if len(audio) < SR:
+        raise PreprocessingError("The recording is shorter than one second.")
+    if float(np.abs(audio).max()) < 1e-4:
+        raise PreprocessingError("The recording is silent. Check that the right microphone was used.")
+    audio = audio - float(audio.mean())
+    filtered = sosfiltfilt(_HIGHPASS, audio).astype(np.float32)
+    snr = estimate_snr(filtered)
+    speech = level(filtered)
+    clean = level(denoiser(speech, progress))
+    blend = noise_reduction == "on" or (noise_reduction == "auto" and snr < NOISY_DB)
+    asr = level(0.5 * speech + 0.5 * clean) if blend else speech
+    rms = 20 * np.log10(float(np.sqrt(np.mean(audio ** 2))) + 1e-9)
+    return Prepared(speech, asr, clean, round(snr, 1), round(rms, 1), blend)
 
-    # --- Compute audio features for metadata ---
-    duration = waveform.shape[1] / sample_rate
-    rms_db = 20 * np.log10(waveform.numpy().std() + 1e-8)
 
-    ctx["processed_wav"] = processed_wav
-    ctx["audio_meta"] = {
-        "original_sr": info.samplerate,
-        "original_channels": info.channels,
-        "original_format": info.format,
-        "processed_sr": TARGET_SR,
-        "duration_seconds": round(duration, 2),
-        "rms_db": round(float(rms_db), 2),
-        "num_samples": waveform.shape[1],
-    }
-
-    logger.info(f"Preprocessing done: {duration:.1f}s audio ready for ASR + diarization")
-    return ctx
+def waveform(audio: np.ndarray, bins: int = 1600) -> list[int]:
+    """Peak envelope for the player, 0 to 100."""
+    bins = min(bins, max(1, len(audio) // 160))
+    edges = np.linspace(0, len(audio), bins + 1).astype(int)[:-1]
+    peak = np.maximum.reduceat(np.abs(audio), edges)
+    top = float(np.percentile(peak, 99)) or 1.0
+    return np.clip(peak / top * 100, 0, 100).round().astype(int).tolist()

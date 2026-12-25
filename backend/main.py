@@ -1,135 +1,136 @@
-"""
-SpeechForge — Speech Data Annotation Pipeline
-FastAPI backend entry point
-"""
+"""SpeechForge API: who said what, and when."""
 
-import asyncio
-import uuid
-from pathlib import Path
-from fastapi import FastAPI, BackgroundTasks, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from __future__ import annotations
 
-from pipeline.acquire import acquire_audio
-from pipeline.preprocess import preprocess_audio
-from pipeline.transcribe import transcribe_audio
-from pipeline.diarize import diarize_audio
-from pipeline.emotion import tag_emotions
-from pipeline.export import export_results
+import threading
+from contextlib import asynccontextmanager
+from datetime import timedelta
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+import config
+from db import Recording, SessionLocal, User, init_db, now
+from routes import auth, library, recordings, system, voices
+from search import index
+from utils.errors import SpeechForgeError
 from utils.logger import get_logger
-from utils.idempotency import JobStore
+from worker import remove_files, worker
 
-logger = get_logger(__name__)
-app = FastAPI(title="SpeechForge API", version="1.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-job_store = JobStore(path="data/jobs.json")
-
-PIPELINE_STAGES = [
-    ("acquire",     "Downloading & extracting audio",    acquire_audio),
-    ("preprocess",  "Normalizing audio (16kHz mono WAV)", preprocess_audio),
-    ("transcribe",  "Whisper ASR — multilingual",        transcribe_audio),
-    ("diarize",     "Speaker diarization → RTTM",        diarize_audio),
-    ("emotion",     "Emotion tagging per segment",       tag_emotions),
-    ("export",      "Exporting JSON / RTTM / CSV",       export_results),
-]
+logger = get_logger("api")
 
 
-class JobRequest(BaseModel):
-    source: str          # YouTube URL or local file path
-    language: str = "auto"   # "auto", "hi", "ta", "te", "bn", "en", ...
-    num_speakers: int | None = None  # hint for diarization
+def purge_expired() -> None:
+    """Delete recordings that are older than their owner chose to keep them."""
+    with SessionLocal() as db:
+        for user in db.query(User):
+            days = (user.settings or {}).get("keep_days") or 0
+            if days:
+                old = db.query(Recording).filter(Recording.user_id == user.id, Recording.created_at < now() - timedelta(days=days),
+                                                 Recording.status.in_(["done", "failed"])).all()
+                ids = [r.id for r in old]
+                for r in old:
+                    db.delete(r)
+                db.commit()
+                for i in ids:
+                    index.refresh(i)
+                    remove_files(i)
+                if ids:
+                    logger.info(f"Removed {len(ids)} recording(s) past their retention period")
 
 
-async def run_pipeline(job_id: str, source: str, language: str, num_speakers: int | None):
-    """Execute the full annotation pipeline with stage checkpointing."""
-    workspace = Path(f"data/jobs/{job_id}")
-    workspace.mkdir(parents=True, exist_ok=True)
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    worker.start()
+    threading.Thread(target=index.warm, daemon=True).start()
+    stop = threading.Event()
 
-    ctx = {
-        "job_id": job_id,
-        "source": source,
-        "language": language,
-        "num_speakers": num_speakers,
-        "workspace": workspace,
-    }
-
-    for stage_key, stage_label, stage_fn in PIPELINE_STAGES:
-        # Idempotency: skip already-completed stages on resume
-        if job_store.stage_done(job_id, stage_key):
-            logger.info(f"[{job_id}] Skipping completed stage: {stage_key}")
-            continue
-
-        logger.info(f"[{job_id}] Starting stage: {stage_key}")
-        job_store.update(job_id, status="running", current_stage=stage_label, progress=_stage_pct(stage_key))
-
-        try:
-            ctx = await asyncio.to_thread(stage_fn, ctx)
-            job_store.mark_stage_done(job_id, stage_key)
-            logger.info(f"[{job_id}] Completed stage: {stage_key}")
-
-        except Exception as exc:
-            logger.error(f"[{job_id}] Stage '{stage_key}' failed: {exc}", exc_info=True)
-            job_store.update(job_id, status="failed", error=str(exc), current_stage=stage_key)
-            return
-
-    job_store.update(job_id, status="done", progress=100, current_stage="complete")
-    logger.info(f"[{job_id}] Pipeline complete.")
+    def janitor():
+        while True:
+            try:
+                purge_expired()
+            except Exception:
+                logger.exception("Retention clean-up failed")
+            if stop.wait(3600):
+                return
+    threading.Thread(target=janitor, daemon=True).start()
+    logger.info("SpeechForge is ready")
+    yield
+    stop.set()
+    worker.stop()
 
 
-def _stage_pct(stage_key: str) -> int:
-    keys = [s[0] for s in PIPELINE_STAGES]
-    idx = keys.index(stage_key)
-    return int((idx / len(keys)) * 100)
+app = FastAPI(title="SpeechForge", version="2.1.0", lifespan=lifespan, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json",
+              description="Speech recognition, speaker diarization and word timestamps, running entirely on your own machine.")
 
 
-@app.post("/jobs", status_code=202)
-async def create_job(req: JobRequest, background_tasks: BackgroundTasks):
-    job_id = str(uuid.uuid4())[:8]
-    job_store.create(job_id, source=req.source, language=req.language)
-    background_tasks.add_task(run_pipeline, job_id, req.source, req.language, req.num_speakers)
-    logger.info(f"Job created: {job_id} | source={req.source}")
-    return {"job_id": job_id, "status": "queued"}
+class SelectiveGZip(GZipMiddleware):
+    """Compress JSON and scripts. Audio is already compressed and must keep its byte ranges."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].endswith("/audio"):
+            return await self.app(scope, receive, send)
+        return await super().__call__(scope, receive, send)
 
 
-@app.get("/jobs/{job_id}")
-async def get_job(job_id: str):
-    job = job_store.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return job
+app.add_middleware(SelectiveGZip, minimum_size=1500)
 
 
-@app.get("/jobs")
-async def list_jobs():
-    return job_store.list_all()
+@app.middleware("http")
+async def headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Permissions-Policy", "microphone=(self), camera=(), geolocation=()")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
-@app.get("/jobs/{job_id}/export/{fmt}")
-async def export_job(job_id: str, fmt: str):
-    """Download annotation output. fmt: json | rttm | csv"""
-    job = job_store.get(job_id)
-    if not job or job["status"] != "done":
-        raise HTTPException(status_code=404, detail="Job not done or not found")
+@app.exception_handler(SpeechForgeError)
+async def known_error(_: Request, exc: SpeechForgeError):
+    return JSONResponse({"detail": str(exc)}, 422)
 
-    workspace = Path(f"data/jobs/{job_id}")
-    file_map = {
-        "json":  workspace / "annotations.json",
-        "rttm":  workspace / "diarization.rttm",
-        "csv":   workspace / "summary.csv",
-    }
-    if fmt not in file_map:
-        raise HTTPException(status_code=400, detail=f"Unknown format: {fmt}. Use json|rttm|csv")
 
-    path = file_map[fmt]
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Output file not found")
+@app.exception_handler(RequestValidationError)
+async def invalid(_: Request, exc: RequestValidationError):
+    first = exc.errors()[0]
+    field = str(first["loc"][-1]).replace("_", " ")
+    message = first["msg"].removeprefix("Value error, ")
+    if first["type"] == "string_too_short":
+        message = f"needs at least {first['ctx']['min_length']} character(s)"
+    return JSONResponse({"detail": message if first["type"] == "value_error" else f"{field.capitalize()}: {message}"}, 422)
 
-    return FileResponse(path, filename=path.name)
+
+@app.exception_handler(Exception)
+async def unexpected(request: Request, exc: Exception):
+    logger.error(f"{request.method} {request.url.path} failed", exc_info=exc)
+    return JSONResponse({"detail": "Something unexpected went wrong. The details are in the server log."}, 500)
+
+
+for r in (auth, recordings, voices, library, system):
+    app.include_router(r.router)
+
+
+@app.api_route("/api/{rest:path}", methods=["GET", "POST", "PATCH", "PUT", "DELETE"], include_in_schema=False)
+def unknown_api(rest: str):
+    raise HTTPException(404, "There is no such endpoint.")
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def web(path: str):
+    """Serve the built frontend. Unknown paths get index.html, because routing happens in the browser."""
+    root = config.WEB_DIR
+    target = (root / path).resolve()
+    if path and target.is_file() and target.is_relative_to(root):
+        cache = "public, max-age=31536000, immutable" if path.startswith("assets/") else "no-cache"
+        return FileResponse(target, headers={"Cache-Control": cache})
+    index = root / "index.html"
+    if not index.exists():
+        raise StarletteHTTPException(404, "The web app is not built yet. Run: cd frontend && npm install && npm run build")
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})
